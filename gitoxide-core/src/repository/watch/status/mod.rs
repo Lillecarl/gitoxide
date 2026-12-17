@@ -20,11 +20,14 @@ use display::{Log, References};
 
 /// Options for the status log.
 #[derive(Clone, Copy)]
-pub struct StatusOptions {
-    pub thread_limit: Option<usize>,
+pub struct StatusOptions<'a> {
+    pub thread_pool: &'a gix::parallel::ThreadPool,
+    pub worktrees: Option<std::num::NonZeroUsize>,
     pub poll_interval: Duration,
     pub retry_interval: Duration,
 
+    /// Print the status log with terminal colors.
+    pub color: bool,
     /// How repository monitors share filesystem watches.
     pub pool: PoolMode,
 }
@@ -42,19 +45,19 @@ pub enum PoolMode {
 }
 
 /// Stream status transitions from every checkout of the selected repositories, including newly
-/// discovered nested repositories. `open` selects the primary repository and can rediscover it on reload.
+/// discovered nested repositories. `open` rediscovers the primary `repo` on reload.
 /// Paths in `additional_repos` are opened directly using the primary repository's options without inheriting its trust.
 /// Use `settings` to configure watch pooling and refresh scheduling. When discovery exceeds the polling interval,
 /// recheck the live repositories before opening more nested repositories.
-/// Write events to `out` and diagnostics to `err`, enable terminal styling with `color`, and stop when
+/// Write events to `out` and diagnostics to `err`, use `settings` for terminal styling, and stop when
 /// `should_interrupt` returns true.
 pub fn status(
+    repo: Repository,
     mut open: impl FnMut() -> Result<Repository>,
     additional_repos: &[PathBuf],
-    settings: StatusOptions,
+    settings: StatusOptions<'_>,
     mut out: impl Write,
     mut err: impl Write,
-    color: bool,
     mut should_interrupt: impl FnMut() -> bool,
 ) -> Result<()> {
     if should_interrupt() {
@@ -68,7 +71,8 @@ pub fn status(
         PoolMode::PerRepository => Some(WatchPool::default()),
         PoolMode::Shared => shared_pool.clone(),
     };
-    let mut roots = vec![Root::new(&open()?, None, settings, pool_for_project())?];
+    let mut roots = vec![Root::new(&repo, None, settings, pool_for_project())?];
+    drop(repo);
     let directory = checkout_path(roots[0].project.monitor.layout());
     let base = directory.parent().unwrap_or(directory).to_owned();
     for path in additional_repos {
@@ -95,7 +99,7 @@ pub fn status(
         start: Instant::now(),
         out: &mut out,
         err: &mut err,
-        color,
+        color: settings.color,
     };
     loop {
         // Drop both maps within the batch even on interruption or an output error.
@@ -202,7 +206,7 @@ impl<'a> Root<'a> {
     fn new(
         repo: &Repository,
         path: Option<&'a Path>,
-        settings: StatusOptions,
+        settings: StatusOptions<'_>,
         pool: Option<WatchPool>,
     ) -> Result<Self> {
         Ok(Self {
@@ -231,10 +235,12 @@ struct Project {
 }
 
 impl Project {
-    fn new(repo: &Repository, settings: StatusOptions, pool: Option<WatchPool>) -> Result<Self> {
+    fn new(repo: &Repository, settings: StatusOptions<'_>, pool: Option<WatchPool>) -> Result<Self> {
         Ok(Self {
             monitor: repo.monitor(gix::notify::Options {
                 watch_pool: pool,
+                thread_pool: Some(settings.thread_pool.clone()),
+                worktree_limit: settings.worktrees,
                 all_worktrees: true,
                 poll_interval: settings.poll_interval,
                 retry_interval: settings.retry_interval,
@@ -270,7 +276,7 @@ impl Project {
     fn refresh(
         &mut self,
         outcome: Outcome,
-        settings: StatusOptions,
+        settings: StatusOptions<'_>,
         identify_repository: bool,
         log: &mut Log<'_>,
     ) -> Result<Instant> {
@@ -327,6 +333,7 @@ impl Project {
         }
         let empty = Changes::default();
         let now = Instant::now();
+        let mut jobs = Vec::new();
         for layout in std::iter::once(selected).chain(self.monitor.other_worktrees()) {
             if self.monitor.is_primary_missing() || gix::interrupt::is_triggered() {
                 break;
@@ -355,8 +362,21 @@ impl Project {
             if !checkout.due(hints, now) {
                 continue;
             }
-            let mut lines = Vec::new();
-            let result = checkout.refresh(&self.monitor, layout, hints, settings, &mut lines);
+            jobs.push((layout, hints, std::mem::take(checkout), Vec::new(), Ok(())));
+        }
+        let pool = settings.thread_pool;
+        pool.for_each(
+            &mut jobs,
+            settings.worktrees.map_or(pool.size(), Into::into),
+            |(layout, hints, checkout, lines, result)| {
+                if !gix::interrupt::is_triggered() {
+                    *result = checkout.refresh(&self.monitor, layout, hints, lines);
+                }
+            },
+        );
+        // Publish in discovery order regardless of which checkout finished first.
+        for (layout, _, mut checkout, lines, result) in jobs {
+            let directory = checkout_path(layout);
             match result {
                 Ok(()) => checkout.retry = None,
                 Err(error) if !gix::interrupt::is_triggered() => {
@@ -371,6 +391,7 @@ impl Project {
             if !lines.is_empty() {
                 log.event(directory, &checkout.head, &lines)?;
             }
+            self.checkouts.insert(layout.git_dir.clone(), checkout);
         }
         let now = Instant::now();
         let poll_interval = self.monitor.options().poll_interval;
@@ -422,7 +443,6 @@ impl Checkout {
         monitor: &RepositoryMonitor,
         layout: &Layout,
         hints: &Changes,
-        settings: StatusOptions,
         lines: &mut Vec<String>,
     ) -> Result<()> {
         let repo = monitor.open_worktree(&layout.git_dir)?;
@@ -431,7 +451,6 @@ impl Checkout {
             self.handle = Some(monitor.worktree_status(
                 &repo,
                 monitor::Options {
-                    thread_limit: settings.thread_limit,
                     untracked_files: gix::status::UntrackedFiles::Files,
                     ..Default::default()
                 },
