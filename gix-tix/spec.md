@@ -810,6 +810,63 @@ without trading responsiveness for metadata that is not visible.
   The commit pane displays the enrichment note, the checks-pass title and body in
   green, then the commit message, with separators between them. Unselected rows
   and `tix show` retain only the commit title.
+- `tix forge sync` refreshes GitHub Actions state for the forge repository
+  selected from the active branch's fetch remote, including the remembered
+  branch while detached, then the default or sole GitHub fetch remote. It uses
+  HTTPS via `gix-reqwest` and makes one request for up to
+  100 recent workflow runs. It excludes GitHub's generated Dependabot update
+  workflow because it performs repository maintenance. It resolves reported
+  head commits available in the local object database to their trees and keeps
+  the newest run and attempt for each workflow on each tree.
+  Across workflows, active runs take precedence, then failure, incomplete
+  results, and success. Skipped runs are a fallback and mark CI incomplete
+  only when every current run for the tree was skipped.
+- On macOS, in a trusted Git directory, `tix.forge.githubKeychainService` and
+  `tix.forge.githubKeychainAccount` together select a generic password item in the
+  login Keychain. Only user Git config supplies the selector. Manual sync and the
+  initial foreground configuration of automatic polling resolve the item. The
+  background worker uses the resulting sensitive bearer header in memory for
+  `https://api.github.com`. Changes to the selector or item take effect in a new
+  Tix session. A lookup error pauses automatic polling and leaves the last
+  observation available as stale. Sync without a selector is anonymous, as is
+  sync on other platforms. An anonymous rate-limit delay gives way to the
+  authenticated budget when credentials become available.
+- Forge CI observations are stored as tree notes in a per-worktree, per-forge
+  reference under `refs/worktree/tix/enrich-tree-ci`. Automatic updates use a
+  companion ref so the exact-ref undo and redo of `checks-pass` remain valid.
+  Sync merges newer observations into the existing notes and publishes the notes
+  and poll metadata in one checked reference update after the HTTP request.
+  The TUI and `tix show`
+  place `⏳`, `🟢`, `🔴`, or `⚪` beside existing enrichments for queued or running,
+  passed, failed, or incomplete CI. A selected row shows its status and identifies
+  PR CI, which GitHub can run on a merge result while reporting the PR head SHA.
+  Commits with the same tree display the same result.
+  View's **forge CI** toggle (`v f`) shows or hides the gutter and selected
+  commit's CI text for the current session. CI is visible by default.
+- The interactive history view synchronizes forge CI in a background worker.
+  When a GitHub fetch remote is available for the worktree, the command palette
+  (`p`) and Actions menu (`a g`) offer **Forge sync** in history and the ref-tree.
+  Manual sync starts a background refresh regardless of the polling interval
+  and reports completion in the active view. Failures from both manual and
+  automatic sync appear as errors in the active view. History and the ref-tree
+  use the background progress area while a sync is running.
+  An in-flight refresh for the same forge target prevents a duplicate request.
+  Losing terminal focus suspends new polls until focus returns. An in-flight
+  sync runs to completion and reports its result even while unfocused.
+  `tix.forge.syncInterval` sets the interval in seconds and defaults to 120.
+  Set it to zero for manual sync only. With automatic sync enabled, regaining
+  terminal focus refreshes authenticated CI once the cached observation is at
+  least `tix.forge.focusFreshness` seconds old. The setting defaults to 30.
+  The same window delays focus retries after a failed sync. GitHub's reported
+  rate limit delays all requests. Errors retain the last observation and the TUI
+  marks it stale. `tix show` and `--quit-on-finish` read cached results.
+- Interactive Tix publishes the OSC 1337 user variable `remote-branch-ci-status`
+  on startup and when its value changes. It reads the active branch's configured
+  remote-tracking tip for the selected forge when that commit is in the history
+  view. Queued or running CI yields `pending`, failed CI yields `failure`, and
+  passed CI yields `success`. Hidden CI, a tip outside the history view, or an
+  unavailable result, including incomplete CI, unsets the variable with the
+  name-only `SetUserVar=remote-branch-ci-status` payload.
 - Commit and selected-note titles render Markdown styling. Block-shaped title
   output is flattened onto the single history row; plain command output retains
   the rendered text without terminal styling. Markdown code preserves the
@@ -1105,6 +1162,7 @@ without trading responsiveness for metadata that is not visible.
 | `v t` | Toggle attribution trailers. |
 | `v m` | Toggle mailmap resolution. |
 | `v r` | Cycle all, normal, and no reference labels. |
+| `v f` | Show or hide forge CI status. |
 | `Shift-H` / `v h` | Show or hide explicit or inferred hidden ancestry from history or a focused changes pane. |
 | `r` | Hide reference labels or restore the mode visible when they were hidden. |
 | `m`/`]` | Toggle the commit-message view. |
@@ -3018,9 +3076,9 @@ views.
   Pressing a group key while another group is open switches directly to that
   group, and `p` opens the command palette from any group; `? e` cycles the
   changes panes.
-- While the `v` group is open, `d`, `i`, `c`, `s`, `e`, `m`, `t`, `r`, and `h`
+- While the `v` group is open, `d`, `i`, `c`, `s`, `e`, `m`, `t`, `r`, `f`, and `h`
   control dates, IDs, entry selection, emails, names, mailmap, trailers,
-  references, and hidden commits.
+  references, forge CI, and hidden commits.
 - The `n` in `enrich` toggles its shortcut group. On any commit eligible for rewording,
   `n t` toggles `[commit] todo`, preserving a saved note, and `n o` opens
   `[commit] note` in Git's editor as Markdown. Saving or removing a note preserves
