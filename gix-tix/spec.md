@@ -814,13 +814,17 @@ without trading responsiveness for metadata that is not visible.
   selected from the active branch's fetch remote, including the remembered
   branch while detached, then the default or sole GitHub fetch remote. It uses
   HTTPS via `gix-reqwest` and makes one request for up to
-  100 recent workflow runs. It excludes GitHub's generated Dependabot update
-  workflow because it performs repository maintenance. It resolves reported
+  100 recent workflow runs. If a different GitHub repository is identified by
+  the active branch's pinned PR, the `upstream` remote, or the default fetch
+  remote in that order, sync also requests up to 100 recent `pull_request` runs
+  there. It excludes GitHub's generated Dependabot update workflow because it
+  performs repository maintenance. It resolves reported
   head commits available in the local object database to their trees and keeps
-  the newest run and attempt for each workflow on each tree.
-  Across workflows, active runs take precedence, then failure, incomplete
-  results, and success. Skipped runs are a fallback and mark CI incomplete
-  only when every current run for the tree was skipped.
+  the newest run and attempt for each workflow and repository on each tree.
+  Among non-skipped runs, upstream PR results take precedence over results from
+  the fetch repository for the same tree. Within each source, active runs take
+  precedence, then failure, incomplete results, and success. Skipped runs mark
+  CI incomplete only when every current run for the tree was skipped.
 - On macOS, in a trusted Git directory, `tix.forge.githubKeychainService` and
   `tix.forge.githubKeychainAccount` together select a generic password item in the
   login Keychain. Only user Git config supplies the selector. Manual sync and the
@@ -831,15 +835,18 @@ without trading responsiveness for metadata that is not visible.
   observation available as stale. Sync without a selector is anonymous, as is
   sync on other platforms. An anonymous rate-limit delay gives way to the
   authenticated budget when credentials become available.
-- Forge CI observations are stored as tree notes in a per-worktree, per-forge
-  reference under `refs/worktree/tix/enrich-tree-ci`. Automatic updates use a
-  companion ref so the exact-ref undo and redo of `checks-pass` remain valid.
+- Forge CI observations are stored as tree notes in a per-worktree reference
+  under `refs/worktree/tix/enrich-tree-ci` for the fetch repository and optional
+  upstream repository. Existing fetch-only notes seed the first sync with an
+  upstream. Automatic updates use a companion ref so the exact-ref undo and
+  redo of `checks-pass` remain valid.
   Sync merges newer observations into the existing notes and publishes the notes
-  and poll metadata in one checked reference update after the HTTP request.
+  and poll metadata in one checked reference update after the HTTP requests.
   The TUI and `tix show`
   place `⏳`, `🟢`, `🔴`, or `⚪` beside existing enrichments for queued or running,
   passed, failed, or incomplete CI. A selected row shows its status and identifies
   PR CI, which GitHub can run on a merge result while reporting the PR head SHA.
+  When the result comes from an upstream PR run, the status names its repository.
   Commits with the same tree display the same result.
   View's **forge CI** toggle (`v f`) shows or hides the gutter and selected
   commit's CI text for the current session. CI is visible by default.
@@ -862,7 +869,7 @@ without trading responsiveness for metadata that is not visible.
   marks it stale. `tix show` and `--quit-on-finish` read cached results.
 - Interactive Tix publishes the OSC 1337 user variable `remote-branch-ci-status`
   on startup and when its value changes. It reads the active branch's configured
-  remote-tracking tip for the selected forge when that commit is in the history
+  remote-tracking tip for the fetch repository when that commit is in the history
   view. Queued or running CI yields `pending`, failed CI yields `failure`, and
   passed CI yields `success`. Hidden CI, a tip outside the history view, or an
   unavailable result, including incomplete CI, unsets the variable with the
