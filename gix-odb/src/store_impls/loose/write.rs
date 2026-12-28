@@ -98,6 +98,10 @@ impl gix_object::Write for Store {
 
 type CompressedTempfile = deflate::Write<NamedTempFile>;
 
+/// `git prune-packed`, which `git gc` and `git maintenance` run, removes an object directory once it is empty.
+/// That can happen between creating the directory and moving an object into it, so both steps repeat this often.
+const MAX_PERSIST_ATTEMPTS: usize = 16;
+
 /// Access
 impl Store {
     /// Return the path to the object with `id`.
@@ -153,18 +157,25 @@ impl Store {
         let object_dir = object_path
             .parent()
             .expect("each object path has a 1 hex-bytes directory");
-        if let Err(err) = fs::create_dir(object_dir) {
-            match err.kind() {
-                io::ErrorKind::AlreadyExists => {}
-                _ => {
-                    return Err(
-                        err.and_raise(Message::new("Could not create object directory").with("path", object_dir))
-                    );
+        let mut file = file.into_inner();
+        let mut attempts_left = MAX_PERSIST_ATTEMPTS;
+        let res = loop {
+            if let Err(err) = fs::create_dir(object_dir) {
+                match err.kind() {
+                    io::ErrorKind::AlreadyExists => {}
+                    _ => {
+                        return Err(
+                            err.and_raise(Message::new("Could not create object directory").with("path", object_dir))
+                        );
+                    }
                 }
             }
-        }
-        let file = file.into_inner();
-        let res = file.persist(&object_path);
+            attempts_left -= 1;
+            match file.persist(&object_path) {
+                Err(err) if err.error.kind() == io::ErrorKind::NotFound && attempts_left > 0 => file = err.file,
+                res => break res,
+            }
+        };
         // On windows, we assume that such errors are due to its special filesystem semantics,
         // on any other platform that would be a legitimate error though.
         #[cfg(windows)]

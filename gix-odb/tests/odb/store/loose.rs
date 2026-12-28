@@ -146,6 +146,32 @@ mod write {
     }
 
     #[test]
+    fn object_directories_may_be_removed_concurrently() -> gix_testtools::TestResult {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = gix_testtools::tempfile::tempdir()?;
+        let db = ldb_at(dir.path());
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    for byte in 0..=u8::MAX {
+                        // Fails if the directory is missing or holds an object, like the cleanup of `git prune-packed`.
+                        std::fs::remove_dir(dir.path().join(format!("{byte:02x}"))).ok();
+                    }
+                }
+            });
+            let res = (0..20_000_u32).try_for_each(|n| -> gix_testtools::TestResult {
+                let id = db.write_buf(gix_object::Kind::Blob, &n.to_le_bytes())?;
+                std::fs::remove_file(db.object_path(&id))?;
+                Ok(())
+            });
+            done.store(true, Ordering::Relaxed);
+            res
+        })
+    }
+
+    #[test]
     fn read_and_write() -> gix_testtools::TestResult {
         let dir = gix_testtools::tempfile::tempdir()?;
         let db = ldb_at(dir.path());
